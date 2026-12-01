@@ -19,6 +19,7 @@ import { ParkingSegmentsService } from '../../parking/services/parking-segments.
 import { User } from '../../users/entities/users.entity.js';
 import { CreateParkingPaymentDto } from '../dto/payment.dto.js';
 import type { CashPaymentDto, PaymentStatusDto, QrPaymentDto } from '../dto/payment.dto.js';
+import { ParkingPayment } from '../entities/parking-payments.entity.js';
 import { Payment } from '../entities/payments.entity.js';
 
 @Injectable()
@@ -34,27 +35,35 @@ export class PaymentsService {
 
   async createQr(input: CreateParkingPaymentDto): Promise<QrPaymentDto> {
     const { plate, vehicleType, parkingSegmentId, durationMinutes } = input;
-    const manager = this.dataSource.manager;
     await this.parkingSegmentsService.requireActive(parkingSegmentId);
     const { purchasedAt, amount, intervalMinutes, quotedExpiresAt } = await this.parkingPurchaseService.getQuote(input);
-    const payment = await manager
-      .save(
-        manager.create(Payment, {
-          plate,
-          vehicleType,
-          parkingSegmentId,
-          durationMinutes,
-          intervalMinutes,
-          quotedExpiresAt,
-          amount,
-          method: 'qr',
-          status: 'pending',
-          parkingSessionId: null,
-          recordedByUserId: null,
-          // La intención queda vinculada a la fecha en que se calculó la cotización.
-          createdAt: purchasedAt,
-        }),
-      )
+    const payment = await this.dataSource
+      .transaction(async (manager) => {
+        const payment = await manager.save(
+          manager.create(Payment, {
+            purpose: 'parking',
+            amount,
+            method: 'qr',
+            status: 'pending',
+            recordedByUserId: null,
+            // La intención queda vinculada a la fecha en que se calculó la cotización.
+            createdAt: purchasedAt,
+          }),
+        );
+        await manager.save(
+          manager.create(ParkingPayment, {
+            paymentId: payment.id,
+            plate,
+            vehicleType,
+            parkingSegmentId,
+            durationMinutes,
+            intervalMinutes,
+            quotedExpiresAt,
+            parkingSessionId: null,
+          }),
+        );
+        return payment;
+      })
       .catch((error: unknown) => {
         if (error instanceof QueryFailedError && (error.driverError as { code?: string }).code === '23503') {
           throw new NotFoundException(`No existe el tramo ${parkingSegmentId}.`);
@@ -75,7 +84,7 @@ export class PaymentsService {
     }
 
     // La integración bancaria completará el campo qr con los datos del proveedor.
-    return Object.assign(this.toStatus(payment, null), { qr: null });
+    return Object.assign(this.toStatus(payment, quotedExpiresAt, null), { qr: null });
   }
 
   async createCash(input: CreateParkingPaymentDto, controllerId: number | null): Promise<CashPaymentDto> {
@@ -115,18 +124,24 @@ export class PaymentsService {
       const session = await this.saveSession(manager, dto, quote);
       const payment = await manager.save(
         manager.create(Payment, {
+          purpose: 'parking',
+          amount,
+          method: 'cash',
+          status: 'confirmed',
+          recordedByUserId: controllerId,
+          paidAt: purchasedAt,
+        }),
+      );
+      await manager.save(
+        manager.create(ParkingPayment, {
+          paymentId: payment.id,
           plate,
           vehicleType,
           parkingSegmentId,
           durationMinutes,
           intervalMinutes,
           quotedExpiresAt,
-          amount,
-          method: 'cash',
-          status: 'confirmed',
           parkingSessionId: session.id,
-          recordedByUserId: controllerId,
-          paidAt: purchasedAt,
         }),
       );
 
@@ -142,24 +157,25 @@ export class PaymentsService {
   }
 
   async getStatus(id: string): Promise<PaymentStatusDto> {
-    const payment = await this.dataSource.manager.findOne(Payment, {
-      where: { id },
-      relations: { parkingSession: true },
+    const parkingPayment = await this.dataSource.manager.findOne(ParkingPayment, {
+      where: { paymentId: id, payment: { purpose: 'parking' } },
+      relations: { payment: true, parkingSession: true },
     });
-    if (!payment) {
+    if (!parkingPayment) {
       throw new NotFoundException('No existe el pago solicitado.');
     }
-    return this.toStatus(payment, payment.parkingSession);
+    return this.toStatus(parkingPayment.payment, parkingPayment.quotedExpiresAt, parkingPayment.parkingSession);
   }
 
   confirmQrPayment(id: string): Promise<PaymentStatusDto> {
     return this.dataSource.transaction('READ COMMITTED', async (manager) => {
       // Las confirmaciones del mismo pago esperan aquí y comprueban el estado antes de ampliar.
       const payment = await manager.findOne(Payment, {
-        where: { id },
+        where: { id, purpose: 'parking' },
         lock: { mode: 'pessimistic_write' },
       });
-      if (!payment) {
+      const parkingPayment = payment && (await manager.findOneBy(ParkingPayment, { paymentId: id }));
+      if (!payment || !parkingPayment) {
         throw new NotFoundException('No existe el pago solicitado.');
       }
       if (payment.method !== 'qr' || payment.status === 'failed') {
@@ -167,32 +183,39 @@ export class PaymentsService {
       }
       if (payment.status === 'confirmed') {
         const session =
-          payment.parkingSessionId === null
+          parkingPayment.parkingSessionId === null
             ? null
-            : await manager.findOneBy(ParkingSession, { id: payment.parkingSessionId });
-        return this.toStatus(payment, session);
+            : await manager.findOneBy(ParkingSession, { id: parkingPayment.parkingSessionId });
+        return this.toStatus(payment, parkingPayment.quotedExpiresAt, session);
       }
 
-      await this.parkingSegmentsService.lockForSessionPurchase(payment.parkingSegmentId, manager);
+      await this.parkingSegmentsService.lockForSessionPurchase(parkingPayment.parkingSegmentId, manager);
       // El QR conserva el importe y el tamaño del bloque de la cotización.
-      const window = await this.parkingPurchaseService.getSessionWindow(payment, payment.intervalMinutes, manager);
+      const window = await this.parkingPurchaseService.getSessionWindow(
+        parkingPayment,
+        parkingPayment.intervalMinutes,
+        manager,
+      );
       const { purchasedAt, quotedExpiresAt } = window;
       if (!isSameParkingDay(payment.createdAt, purchasedAt)) {
         throw new ConflictException('El pago QR solo se puede confirmar en la fecha local de su cotización.');
       }
       // El bloque debe seguir cabiendo entero o vencer al mismo cierre cotizado.
-      if (quotedExpiresAt?.getTime() !== payment.quotedExpiresAt?.getTime()) {
+      if (quotedExpiresAt?.getTime() !== parkingPayment.quotedExpiresAt?.getTime()) {
         throw new ConflictException('La vigencia del estacionamiento ya no coincide con la cotización del pago QR.');
       }
-      const session = await this.saveSession(manager, payment, window);
+      const session = await this.saveSession(manager, parkingPayment, window);
+      // Solo se vincula la sesión cuando el pago queda confirmado en esta misma transacción.
       await manager.update(Payment, id, {
         status: 'confirmed',
         paidAt: purchasedAt,
+      });
+      await manager.update(ParkingPayment, id, {
         parkingSessionId: session.id,
       });
 
       payment.status = 'confirmed';
-      return this.toStatus(payment, session);
+      return this.toStatus(payment, parkingPayment.quotedExpiresAt, session);
     });
   }
 
@@ -207,12 +230,12 @@ export class PaymentsService {
     return manager.save(target);
   }
 
-  private toStatus(payment: Payment, session: ParkingSession | null): PaymentStatusDto {
+  private toStatus(payment: Payment, quotedExpiresAt: Date | null, session: ParkingSession | null): PaymentStatusDto {
     return {
       id: payment.id,
       amount: payment.amount,
       status: payment.status,
-      quotedExpiresAt: payment.quotedExpiresAt,
+      quotedExpiresAt,
       session: session && {
         id: session.id,
         startsAt: session.startsAt,

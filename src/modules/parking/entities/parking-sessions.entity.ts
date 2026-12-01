@@ -10,7 +10,7 @@ import {
 } from 'typeorm';
 import type { Relation } from 'typeorm';
 import { VehicleType } from '../../../common/enums/vehicle-type.enum.js';
-import { Payment } from '../../payments/entities/payments.entity.js';
+import { ParkingPayment } from '../../payments/entities/parking-payments.entity.js';
 import { ParkingSegment } from './parking-segments.entity.js';
 
 @Entity('parking_sessions')
@@ -42,6 +42,6 @@ export class ParkingSession {
   @ManyToOne(() => ParkingSegment, { nullable: false })
   parkingSegment: Relation<ParkingSegment>;
 
-  @OneToMany(() => Payment, (payment) => payment.parkingSession)
-  payments: Relation<Payment[]>;
+  @OneToMany(() => ParkingPayment, (payment) => payment.parkingSession)
+  payments: Relation<ParkingPayment[]>;
 }

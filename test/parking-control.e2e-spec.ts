@@ -8,11 +8,13 @@ import { DataSource, IsNull } from 'typeorm';
 import type { EntitySubscriberInterface } from 'typeorm';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { VehicleType } from '../src/common/enums/vehicle-type.enum.js';
+import { InfractionsModule } from '../src/modules/infractions/infractions.module.js';
 import { ParkingHoliday } from '../src/modules/parking/entities/parking-holidays.entity.js';
 import { ParkingRate } from '../src/modules/parking/entities/parking-rates.entity.js';
 import { ParkingSchedule } from '../src/modules/parking/entities/parking-schedules.entity.js';
 import { ParkingSegment } from '../src/modules/parking/entities/parking-segments.entity.js';
 import { ParkingSession } from '../src/modules/parking/entities/parking-sessions.entity.js';
+import { ParkingPayment } from '../src/modules/payments/entities/parking-payments.entity.js';
 import { Payment } from '../src/modules/payments/entities/payments.entity.js';
 import { PaymentsModule } from '../src/modules/payments/payments.module.js';
 import { PaymentsService } from '../src/modules/payments/services/payments.service.js';
@@ -63,6 +65,7 @@ describe.skipIf(!databaseUrl && !temporaryCluster)('Control municipal y pagos', 
           autoLoadEntities: true,
           synchronize: true,
         }),
+        InfractionsModule,
         UsersModule,
         PaymentsModule,
       ],
@@ -246,15 +249,21 @@ describe.skipIf(!databaseUrl && !temporaryCluster)('Control municipal y pagos', 
       },
     });
 
-    const payment = await dataSource.getRepository(Payment).findOneByOrFail({ id: result.id });
+    const payment = await dataSource.getRepository(ParkingPayment).findOneOrFail({
+      where: { paymentId: result.id },
+      relations: { payment: true },
+    });
     expect(payment).toMatchObject({
       plate: 'CASH123',
-      amount: '5.00',
-      method: 'cash',
-      status: 'confirmed',
-      paidAt: at('11:30'),
-      recordedByUserId: controller.id,
       parkingSessionId: result.session.id,
+      payment: {
+        purpose: 'parking',
+        amount: '5.00',
+        method: 'cash',
+        status: 'confirmed',
+        paidAt: at('11:30'),
+        recordedByUserId: controller.id,
+      },
     });
     const session = await dataSource.getRepository(ParkingSession).findOneByOrFail({ id: result.session.id });
     expect(session).toMatchObject({
@@ -268,10 +277,12 @@ describe.skipIf(!databaseUrl && !temporaryCluster)('Control municipal y pagos', 
   it.each([false, true])('revierte la sesión si falla la escritura del pago (ampliación=%s)', async (extend) => {
     const input = paymentInput(extend ? 'ROLLBACKEXT' : 'ROLLBACK', 30);
     const original = extend ? await paymentsService.createCash(input, controller.id) : null;
-    const failure: EntitySubscriberInterface<Payment> = {
-      listenTo: () => Payment,
+    let failedPaymentId: string | undefined;
+    const failure: EntitySubscriberInterface<ParkingPayment> = {
+      listenTo: () => ParkingPayment,
       async beforeInsert({ entity, manager }) {
         if (entity.plate === input.plate) {
+          failedPaymentId = entity.paymentId;
           const session = await manager.findOneBy(ParkingSession, {
             plate: entity.plate,
           });
@@ -286,7 +297,9 @@ describe.skipIf(!databaseUrl && !temporaryCluster)('Control municipal y pagos', 
       await expect(paymentsService.createCash(input, controller.id)).rejects.toThrow('Fallo de escritura del pago');
       const sessions = await dataSource.getRepository(ParkingSession).findBy({ plate: input.plate });
       expect(sessions).toEqual(original ? [expect.objectContaining(original.session)] : []);
-      expect(await dataSource.getRepository(Payment).countBy({ plate: input.plate })).toBe(original ? 1 : 0);
+      expect(await dataSource.getRepository(ParkingPayment).countBy({ plate: input.plate })).toBe(original ? 1 : 0);
+      expect(failedPaymentId).toEqual(expect.any(String));
+      expect(await dataSource.getRepository(Payment).findOneBy({ id: failedPaymentId })).toBeNull();
     } finally {
       dataSource.subscribers.splice(dataSource.subscribers.indexOf(failure), 1);
     }
@@ -307,9 +320,12 @@ describe.skipIf(!databaseUrl && !temporaryCluster)('Control municipal y pagos', 
     expect(sessions).toHaveLength(1);
     expect(sessions[0]).toMatchObject(result.session);
     expect(sessions[0].vehicleType).toBe(VehicleType.Motorcycle);
-    const payments = await dataSource.getRepository(Payment).findBy({ parkingSessionId: result.session.id });
+    const payments = await dataSource.getRepository(ParkingPayment).find({
+      where: { parkingSessionId: result.session.id },
+      relations: { payment: true },
+    });
     expect(payments).toHaveLength(2);
-    expect(payments).toEqual(
+    expect(payments.map(({ payment }) => payment)).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ id: original.id, paidAt: at('10:00'), amount: '1.25' }),
         expect.objectContaining({ id: result.id, paidAt: at('10:10'), amount: '1.25' }),
@@ -322,7 +338,7 @@ describe.skipIf(!databaseUrl && !temporaryCluster)('Control municipal y pagos', 
     await expect(paymentsService.createCash(input, controller.id)).rejects.toMatchObject({ status: 409 });
     await http.post(qr).send(input).expect(409);
     expect(await dataSource.getRepository(ParkingSession).countBy({ plate: input.plate })).toBe(1);
-    expect(await dataSource.getRepository(Payment).countBy({ plate: input.plate })).toBe(0);
+    expect(await dataSource.getRepository(ParkingPayment).countBy({ plate: input.plate })).toBe(0);
   });
 
   it('permite una compra que empieza justo cuando vence la sesión anterior', async () => {
@@ -344,7 +360,7 @@ describe.skipIf(!databaseUrl && !temporaryCluster)('Control municipal y pagos', 
     expect(await dataSource.getRepository(ParkingSession).findBy({ plate: input.plate })).toEqual([
       expect.objectContaining({ id: first.session.id, startsAt: at('10:00'), expiresAt: at('16:00') }),
     ]);
-    expect(await dataSource.getRepository(Payment).countBy({ parkingSessionId: first.session.id })).toBe(2);
+    expect(await dataSource.getRepository(ParkingPayment).countBy({ parkingSessionId: first.session.id })).toBe(2);
   });
 
   it('registra ambos cobros simultáneos para placas distintas en el mismo tramo', async () => {
@@ -355,13 +371,13 @@ describe.skipIf(!databaseUrl && !temporaryCluster)('Control municipal y pagos', 
     expect(first.session.id).not.toBe(second.session.id);
     expect(first.session.startsAt).toEqual(second.session.startsAt);
 
-    const payments = dataSource.getRepository(Payment);
-    await expect(payments.findOneByOrFail({ id: first.id })).resolves.toMatchObject({
+    const payments = dataSource.getRepository(ParkingPayment);
+    await expect(payments.findOneByOrFail({ paymentId: first.id })).resolves.toMatchObject({
       plate: 'CONCURRENT1',
       parkingSegmentId: segment.id,
       parkingSessionId: first.session.id,
     });
-    await expect(payments.findOneByOrFail({ id: second.id })).resolves.toMatchObject({
+    await expect(payments.findOneByOrFail({ paymentId: second.id })).resolves.toMatchObject({
       plate: 'CONCURRENT2',
       parkingSegmentId: segment.id,
       parkingSessionId: second.session.id,
@@ -377,7 +393,7 @@ describe.skipIf(!databaseUrl && !temporaryCluster)('Control municipal y pagos', 
     });
     vi.setSystemTime(at('12:00'));
     await expect(paymentsService.createCash(input, controller.id)).rejects.toMatchObject({ status: 409 });
-    expect(await dataSource.getRepository(Payment).countBy({ plate: input.plate })).toBe(0);
+    expect(await dataSource.getRepository(ParkingPayment).countBy({ plate: input.plate })).toBe(0);
   });
 
   describe('Registro de efectivo sin autenticación', () => {
@@ -388,7 +404,7 @@ describe.skipIf(!databaseUrl && !temporaryCluster)('Control municipal y pagos', 
       const input = paymentInput('BLOCKED');
       await http.post(cash).send(input).expect(403);
       expect(await dataSource.getRepository(ParkingSession).countBy({ plate: input.plate })).toBe(0);
-      expect(await dataSource.getRepository(Payment).countBy({ plate: input.plate })).toBe(0);
+      expect(await dataSource.getRepository(ParkingPayment).countBy({ plate: input.plate })).toBe(0);
     });
 
     it('crea y amplía una sesión en desarrollo con pagos confirmados sin controlador', async () => {
@@ -419,20 +435,21 @@ describe.skipIf(!databaseUrl && !temporaryCluster)('Control municipal y pagos', 
       });
       await http.post(cash).send(input).expect(409);
 
-      const payments = dataSource.getRepository(Payment);
-      const saved = await payments.find({ where: { plate: input.plate }, order: { paidAt: 'ASC' } });
+      const saved = await dataSource.getRepository(ParkingPayment).find({
+        where: { plate: input.plate },
+        relations: { payment: true },
+        order: { payment: { paidAt: 'ASC' } },
+      });
       expect(saved).toEqual(
         [first.id, second.id].map((id) =>
           expect.objectContaining({
-            id,
-            method: 'cash',
-            status: 'confirmed',
+            paymentId: id,
             parkingSessionId: first.session.id,
-            recordedByUserId: null,
+            payment: expect.objectContaining({ method: 'cash', status: 'confirmed', recordedByUserId: null }),
           }),
         ),
       );
-      await expect(payments.update(first.id, { status: 'pending', parkingSessionId: null })).rejects.toMatchObject({
+      await expect(dataSource.getRepository(Payment).update(first.id, { status: 'pending' })).rejects.toMatchObject({
         driverError: { code: '23514' },
       });
     });
@@ -461,10 +478,9 @@ describe.skipIf(!databaseUrl && !temporaryCluster)('Control municipal y pagos', 
         amount,
         session: { startsAt: at(time), expiresAt: at('18:00') },
       });
-      await expect(dataSource.getRepository(Payment).findOneByOrFail({ id: result.id })).resolves.toMatchObject({
-        durationMinutes,
-        intervalMinutes: 30,
-      });
+      await expect(
+        dataSource.getRepository(ParkingPayment).findOneByOrFail({ paymentId: result.id }),
+      ).resolves.toMatchObject({ durationMinutes, intervalMinutes: 30 });
     },
   );
 
@@ -499,7 +515,7 @@ describe.skipIf(!databaseUrl && !temporaryCluster)('Control municipal y pagos', 
     await getOptions().query({ plate: input.plate }).expect(200, options);
     await http.post(qr).send(input).expect(409);
     await expect(paymentsService.createCash(input, controller.id)).rejects.toMatchObject({ status: 409 });
-    expect(await dataSource.getRepository(Payment).countBy({ plate: input.plate })).toBe(2);
+    expect(await dataSource.getRepository(ParkingPayment).countBy({ plate: input.plate })).toBe(2);
   });
 
   it.each([
@@ -575,10 +591,12 @@ describe.skipIf(!databaseUrl && !temporaryCluster)('Control municipal y pagos', 
       active: true,
     });
     const input = { ...paymentInput('QRDELETED'), parkingSegmentId: temporarySegment.id };
-    const removeBeforeInsert: EntitySubscriberInterface<Payment> = {
-      listenTo: () => Payment,
+    let failedPaymentId: string | undefined;
+    const removeBeforeInsert: EntitySubscriberInterface<ParkingPayment> = {
+      listenTo: () => ParkingPayment,
       async beforeInsert({ entity }) {
         if (entity.parkingSegmentId === temporarySegment.id) {
+          failedPaymentId = entity.paymentId;
           await segments.delete(temporarySegment.id);
         }
       },
@@ -586,7 +604,9 @@ describe.skipIf(!databaseUrl && !temporaryCluster)('Control municipal y pagos', 
     dataSource.subscribers.push(removeBeforeInsert);
     try {
       await http.post(qr).send(input).expect(404);
-      expect(await dataSource.getRepository(Payment).countBy({ plate: input.plate })).toBe(0);
+      expect(await dataSource.getRepository(ParkingPayment).countBy({ plate: input.plate })).toBe(0);
+      expect(failedPaymentId).toEqual(expect.any(String));
+      expect(await dataSource.getRepository(Payment).findOneBy({ id: failedPaymentId })).toBeNull();
     } finally {
       dataSource.subscribers.splice(dataSource.subscribers.indexOf(removeBeforeInsert), 1);
     }
@@ -658,11 +678,9 @@ describe.skipIf(!databaseUrl && !temporaryCluster)('Control municipal y pagos', 
     });
     const pending = await http.get(`/api/payments/${body.id}`).expect(200);
     expect(pending.body.quotedExpiresAt).toBe(at('18:00').toISOString());
-    await expect(dataSource.getRepository(Payment).findOneByOrFail({ id: body.id })).resolves.toMatchObject({
-      durationMinutes: 30,
-      intervalMinutes: 30,
-      quotedExpiresAt: at('18:00'),
-    });
+    await expect(
+      dataSource.getRepository(ParkingPayment).findOneByOrFail({ paymentId: body.id }),
+    ).resolves.toMatchObject({ durationMinutes: 30, intervalMinutes: 30, quotedExpiresAt: at('18:00') });
     vi.setSystemTime(at('17:59'));
     const confirmed = await paymentsService.confirmQrPayment(body.id);
     expect(confirmed).toMatchObject({
@@ -825,7 +843,9 @@ describe.skipIf(!databaseUrl && !temporaryCluster)('Control municipal y pagos', 
       .expect(200);
     expect(verified.session).toMatchObject({ id: cashPayment.session.id, expiresAt: at('16:00').toISOString() });
     expect(await dataSource.getRepository(ParkingSession).countBy({ plate: input.plate })).toBe(1);
-    expect(await dataSource.getRepository(Payment).countBy({ parkingSessionId: cashPayment.session.id })).toBe(2);
+    expect(await dataSource.getRepository(ParkingPayment).countBy({ parkingSessionId: cashPayment.session.id })).toBe(
+      2,
+    );
   });
 
   it('confirma dos intenciones QR simultáneas en la misma sesión si caben los minutos comprados', async () => {
@@ -866,10 +886,10 @@ describe.skipIf(!databaseUrl && !temporaryCluster)('Control municipal y pagos', 
         expect.objectContaining({ status: 'rejected', reason: expect.objectContaining({ status: 409 }) }),
       ]),
     );
-    const payments = dataSource.getRepository(Payment);
+    const payments = dataSource.getRepository(ParkingPayment);
     const scope = { plate: input.plate, parkingSegmentId: input.parkingSegmentId };
-    expect(await payments.countBy({ ...scope, status: 'confirmed' })).toBe(1);
-    expect(await payments.countBy({ ...scope, status: 'pending', parkingSessionId: IsNull() })).toBe(1);
+    expect(await payments.countBy({ ...scope, payment: { status: 'confirmed' } })).toBe(1);
+    expect(await payments.countBy({ ...scope, payment: { status: 'pending' }, parkingSessionId: IsNull() })).toBe(1);
     expect(await dataSource.getRepository(ParkingSession).countBy(scope)).toBe(1);
   });
 
@@ -896,12 +916,17 @@ describe.skipIf(!databaseUrl && !temporaryCluster)('Control municipal y pagos', 
     });
     expect(retried).toEqual(confirmed);
     await expect(paymentsService.getStatus(original.id)).resolves.toMatchObject({ session: confirmed.session });
-    await expect(dataSource.getRepository(Payment).findOneByOrFail({ id: body.id })).resolves.toMatchObject({
-      paidAt: at('11:50'),
+    await expect(
+      dataSource.getRepository(ParkingPayment).findOneOrFail({
+        where: { paymentId: body.id },
+        relations: { payment: true },
+      }),
+    ).resolves.toMatchObject({
+      payment: { paidAt: at('11:50') },
       parkingSessionId: original.session.id,
     });
     expect(await dataSource.getRepository(ParkingSession).countBy({ plate: input.plate })).toBe(1);
-    expect(await dataSource.getRepository(Payment).countBy({ parkingSessionId: original.session.id })).toBe(2);
+    expect(await dataSource.getRepository(ParkingPayment).countBy({ parkingSessionId: original.session.id })).toBe(2);
   });
 
   it('crea una sesión desde la confirmación QR si la anterior venció después de cotizar', async () => {
@@ -914,6 +939,18 @@ describe.skipIf(!databaseUrl && !temporaryCluster)('Control municipal y pagos', 
     expect(confirmed.session?.id).not.toBe(original.session.id);
     await expect(paymentsService.getStatus(original.id)).resolves.toMatchObject({ session: original.session });
     expect(await dataSource.getRepository(ParkingSession).countBy({ plate: input.plate })).toBe(2);
+  });
+
+  it('limita la consulta y confirmación de parqueo a pagos con propósito parking', async () => {
+    const payment = await dataSource.getRepository(Payment).save({
+      purpose: 'infraction',
+      amount: '5.00',
+      method: 'qr',
+      status: 'pending',
+    });
+
+    await http.get(`/api/payments/${payment.id}`).expect(404);
+    await expect(paymentsService.confirmQrPayment(payment.id)).rejects.toMatchObject({ status: 404 });
   });
 
   it('confirma de forma idempotente dos solicitudes simultáneas para el mismo UUID', async () => {
@@ -944,12 +981,14 @@ describe.skipIf(!databaseUrl && !temporaryCluster)('Control municipal y pagos', 
       session: { expiresAt: at('12:00') },
     });
     expect(retried).toEqual(confirmed);
-    const payment = await dataSource.getRepository(Payment).findOneByOrFail({ id: body.id });
+    const payment = await dataSource.getRepository(ParkingPayment).findOneOrFail({
+      where: { paymentId: body.id },
+      relations: { payment: true },
+    });
     expect(payment).toMatchObject({
       plate: 'QRTEST',
-      method: 'qr',
       parkingSessionId: confirmed.session?.id,
-      recordedByUserId: null,
+      payment: { purpose: 'parking', method: 'qr', recordedByUserId: null },
     });
     expect(await dataSource.getRepository(ParkingSession).countBy({ plate: 'QRTEST' })).toBe(1);
   });
@@ -957,14 +996,15 @@ describe.skipIf(!databaseUrl && !temporaryCluster)('Control municipal y pagos', 
   it('revierte la sesión y la confirmación QR si falla la transacción', async () => {
     const input = paymentInput('QRROLLBACK');
     const { body } = await http.post(qr).send(input).expect(201);
-    const failure: EntitySubscriberInterface<Payment> = {
-      listenTo: () => Payment,
+    const failure: EntitySubscriberInterface<ParkingPayment> = {
+      listenTo: () => ParkingPayment,
       async afterUpdate({ entity, manager }) {
-        if (entity?.status !== 'confirmed') return;
+        if (!entity?.parkingSessionId) return;
+        const parkingPayment = await manager.findOneByOrFail(ParkingPayment, { paymentId: body.id });
         const payment = await manager.findOneByOrFail(Payment, { id: body.id });
-        expect(payment).toMatchObject({ status: 'confirmed', parkingSessionId: expect.any(Number) });
+        expect(payment).toMatchObject({ status: 'confirmed', paidAt: expect.any(Date) });
         const session = await manager.findOneByOrFail(ParkingSession, { plate: input.plate });
-        expect(session.id).toBe(payment.parkingSessionId);
+        expect(session.id).toBe(parkingPayment.parkingSessionId);
         throw new Error('Fallo después de confirmar el QR');
       },
     };
