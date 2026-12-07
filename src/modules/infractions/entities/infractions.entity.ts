@@ -27,6 +27,7 @@ export class Infraction {
   @Column('timestamptz', { nullable: true })
   cancelledAt: Date | null;
 
+  // TODO: Exigir el funcionario al anular la infracción con SIAU.
   @Index()
   @Column('integer', { nullable: true })
   cancelledByUserId: number | null;

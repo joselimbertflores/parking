@@ -3,6 +3,7 @@ import {
   ConflictException,
   ForbiddenException,
   Injectable,
+  InternalServerErrorException,
   Logger,
   NotFoundException,
 } from '@nestjs/common';
@@ -18,9 +19,10 @@ import { ParkingPurchaseService } from '../../parking/services/parking-purchase.
 import { ParkingSegmentsService } from '../../parking/services/parking-segments.service.js';
 import { User } from '../../users/entities/users.entity.js';
 import { CreateParkingPaymentDto } from '../dto/payment.dto.js';
-import type { CashPaymentDto, PaymentStatusDto, QrPaymentDto } from '../dto/payment.dto.js';
+import type { CashPaymentDto } from '../dto/payment.dto.js';
 import { ParkingPayment } from '../entities/parking-payments.entity.js';
 import { Payment } from '../entities/payments.entity.js';
+import { lockPaymentAttempt } from './payment-attempt.js';
 
 @Injectable()
 export class PaymentsService {
@@ -33,14 +35,28 @@ export class PaymentsService {
     private readonly config: ConfigService<EnvironmentVariables>,
   ) {}
 
-  async createQr(input: CreateParkingPaymentDto): Promise<QrPaymentDto> {
+  async createQr(input: CreateParkingPaymentDto, idempotencyKey: string) {
     const { plate, vehicleType, parkingSegmentId, durationMinutes } = input;
-    await this.parkingSegmentsService.requireActive(parkingSegmentId);
-    const { purchasedAt, amount, intervalMinutes, quotedExpiresAt } = await this.parkingPurchaseService.getQuote(input);
-    const payment = await this.dataSource
-      .transaction(async (manager) => {
+    const { payment, quotedExpiresAt, session, created } = await this.dataSource
+      .transaction('READ COMMITTED', async (manager) => {
+        const existing = await this.lockPurchaseAttempt(manager, idempotencyKey, 'qr', input);
+        if (existing) {
+          return {
+            payment: existing.payment,
+            quotedExpiresAt: existing.quotedExpiresAt,
+            session: existing.parkingSession,
+            created: false,
+          };
+        }
+
+        await this.parkingSegmentsService.requireActive(parkingSegmentId, manager);
+        const { purchasedAt, amount, intervalMinutes, quotedExpiresAt } = await this.parkingPurchaseService.getQuote(
+          input,
+          manager,
+        );
         const payment = await manager.save(
           manager.create(Payment, {
+            idempotencyKey,
             purpose: 'parking',
             amount,
             method: 'qr',
@@ -62,7 +78,7 @@ export class PaymentsService {
             parkingSessionId: null,
           }),
         );
-        return payment;
+        return { payment, quotedExpiresAt, session: null, created: true };
       })
       .catch((error: unknown) => {
         if (error instanceof QueryFailedError && (error.driverError as { code?: string }).code === '23503') {
@@ -71,8 +87,8 @@ export class PaymentsService {
         throw error;
       });
 
-    // TODO: Eliminar esta simulación al integrar el proveedor bancario real.
     if (
+      created &&
       this.config.get('NODE_ENV', { infer: true }) === 'development' &&
       this.config.get('SIMULATE_QR_PAYMENTS', { infer: true }) === 'true'
     ) {
@@ -83,11 +99,10 @@ export class PaymentsService {
       }, 3000).unref();
     }
 
-    // La integración bancaria completará el campo qr con los datos del proveedor.
-    return Object.assign(this.toStatus(payment, quotedExpiresAt, null), { qr: null });
+    return Object.assign(this.toStatus(payment, quotedExpiresAt, session), { qr: null });
   }
 
-  async createCash(input: CreateParkingPaymentDto, controllerId: number | null): Promise<CashPaymentDto> {
+  async createCash(input: CreateParkingPaymentDto, controllerId: number | null, idempotencyKey: string) {
     // TODO: Exigir el controlador autenticado de SIAU y volver a rechazar controllerId nulo en todos los entornos.
     if (controllerId === null && this.config.get('NODE_ENV', { infer: true }) !== 'development') {
       throw new ForbiddenException('El registro en efectivo sin autenticación solo está habilitado en desarrollo.');
@@ -114,16 +129,21 @@ export class PaymentsService {
         throw new ForbiddenException('Se requiere un controlador autorizado.');
       }
     }
-    await this.parkingSegmentsService.requireActive(parkingSegmentId);
-
     return this.dataSource.transaction('READ COMMITTED', async (manager) => {
-      await this.parkingSegmentsService.lockForSessionPurchase(parkingSegmentId, manager);
+      const existing = await this.lockPurchaseAttempt(manager, idempotencyKey, 'cash', dto, controllerId);
+      if (existing) {
+        return this.toCashPayment(existing.payment, existing.parkingSession);
+      }
+
+      await this.parkingSegmentsService.requireActive(parkingSegmentId, manager, { mode: 'pessimistic_read' });
+      await this.parkingPurchaseService.lockForSessionPurchase(plate, manager);
       const quote = await this.parkingPurchaseService.getQuote(dto, manager);
       const { purchasedAt, amount, intervalMinutes, quotedExpiresAt } = quote;
 
       const session = await this.saveSession(manager, dto, quote);
       const payment = await manager.save(
         manager.create(Payment, {
+          idempotencyKey,
           purpose: 'parking',
           amount,
           method: 'cash',
@@ -145,18 +165,40 @@ export class PaymentsService {
         }),
       );
 
-      return {
-        id: payment.id,
-        amount: payment.amount,
-        method: 'cash',
-        status: 'confirmed',
-        paidAt: purchasedAt,
-        session: { id: session.id, startsAt: session.startsAt, expiresAt: session.expiresAt },
-      };
+      return this.toCashPayment(payment, session);
     });
   }
 
-  async getStatus(id: string): Promise<PaymentStatusDto> {
+  private async lockPurchaseAttempt(
+    manager: EntityManager,
+    idempotencyKey: string,
+    method: Payment['method'],
+    input: CreateParkingPaymentDto,
+    controllerId: number | null = null,
+  ) {
+    const existing = await lockPaymentAttempt(manager, idempotencyKey);
+    if (!existing) return null;
+
+    if (existing.purpose !== 'parking' || existing.method !== method || existing.recordedByUserId !== controllerId) {
+      throw new ConflictException('La clave de idempotencia ya se usó para otro pago.');
+    }
+    const parkingPayment = await manager.findOne(ParkingPayment, {
+      where: { paymentId: existing.id },
+      relations: { payment: true, parkingSession: true },
+    });
+    if (
+      !parkingPayment ||
+      parkingPayment.plate !== input.plate ||
+      parkingPayment.vehicleType !== input.vehicleType ||
+      parkingPayment.parkingSegmentId !== input.parkingSegmentId ||
+      parkingPayment.durationMinutes !== input.durationMinutes
+    ) {
+      throw new ConflictException('La clave de idempotencia ya se usó para otro pago.');
+    }
+    return parkingPayment;
+  }
+
+  async getStatus(id: string) {
     const parkingPayment = await this.dataSource.manager.findOne(ParkingPayment, {
       where: { paymentId: id, payment: { purpose: 'parking' } },
       relations: { payment: true, parkingSession: true },
@@ -167,9 +209,8 @@ export class PaymentsService {
     return this.toStatus(parkingPayment.payment, parkingPayment.quotedExpiresAt, parkingPayment.parkingSession);
   }
 
-  confirmQrPayment(id: string): Promise<PaymentStatusDto> {
+  confirmQrPayment(id: string) {
     return this.dataSource.transaction('READ COMMITTED', async (manager) => {
-      // Las confirmaciones del mismo pago esperan aquí y comprueban el estado antes de ampliar.
       const payment = await manager.findOne(Payment, {
         where: { id, purpose: 'parking' },
         lock: { mode: 'pessimistic_write' },
@@ -189,8 +230,7 @@ export class PaymentsService {
         return this.toStatus(payment, parkingPayment.quotedExpiresAt, session);
       }
 
-      await this.parkingSegmentsService.lockForSessionPurchase(parkingPayment.parkingSegmentId, manager);
-      // El QR conserva el importe y el tamaño del bloque de la cotización.
+      await this.parkingPurchaseService.lockForSessionPurchase(parkingPayment.plate, manager);
       const window = await this.parkingPurchaseService.getSessionWindow(
         parkingPayment,
         parkingPayment.intervalMinutes,
@@ -200,12 +240,11 @@ export class PaymentsService {
       if (!isSameParkingDay(payment.createdAt, purchasedAt)) {
         throw new ConflictException('El pago QR solo se puede confirmar en la fecha local de su cotización.');
       }
-      // El bloque debe seguir cabiendo entero o vencer al mismo cierre cotizado.
+      // El QR mantiene el cierre pactado para un bloque parcial.
       if (quotedExpiresAt?.getTime() !== parkingPayment.quotedExpiresAt?.getTime()) {
         throw new ConflictException('La vigencia del estacionamiento ya no coincide con la cotización del pago QR.');
       }
       const session = await this.saveSession(manager, parkingPayment, window);
-      // Solo se vincula la sesión cuando el pago queda confirmado en esta misma transacción.
       await manager.update(Payment, id, {
         status: 'confirmed',
         paidAt: purchasedAt,
@@ -221,26 +260,39 @@ export class PaymentsService {
 
   private saveSession(
     manager: EntityManager,
-    { plate, vehicleType, parkingSegmentId }: CreateParkingPaymentDto,
+    { plate, vehicleType }: CreateParkingPaymentDto,
     { session, purchasedAt, expiresAt }: { session: ParkingSession | null; purchasedAt: Date; expiresAt: Date },
   ) {
-    const target =
-      session ?? manager.create(ParkingSession, { plate, vehicleType, parkingSegmentId, startsAt: purchasedAt });
-    target.expiresAt = expiresAt;
-    return manager.save(target);
+    const parkingSession = session ?? manager.create(ParkingSession, { plate, vehicleType, startsAt: purchasedAt });
+    parkingSession.expiresAt = expiresAt;
+    return manager.save(parkingSession);
   }
 
-  private toStatus(payment: Payment, quotedExpiresAt: Date | null, session: ParkingSession | null): PaymentStatusDto {
+  private toStatus({ id, amount, status }: Payment, quotedExpiresAt: Date | null, session: ParkingSession | null) {
     return {
-      id: payment.id,
-      amount: payment.amount,
-      status: payment.status,
+      id,
+      amount,
+      status,
       quotedExpiresAt,
       session: session && {
         id: session.id,
         startsAt: session.startsAt,
         expiresAt: session.expiresAt,
       },
+    };
+  }
+
+  private toCashPayment(payment: Payment, session: ParkingSession | null): CashPaymentDto {
+    if (!payment.paidAt || !session) {
+      throw new InternalServerErrorException('El pago en efectivo no tiene fecha de pago o sesión.');
+    }
+    return {
+      id: payment.id,
+      amount: payment.amount,
+      method: 'cash',
+      status: 'confirmed',
+      paidAt: payment.paidAt,
+      session: { id: session.id, startsAt: session.startsAt, expiresAt: session.expiresAt },
     };
   }
 }

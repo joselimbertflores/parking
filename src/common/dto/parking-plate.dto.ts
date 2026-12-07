@@ -5,8 +5,7 @@ import { Matches, MaxLength } from 'class-validator';
 export class ParkingPlateDto {
   @ApiProperty({
     example: '1234ABC',
-    description:
-      'La placa normalizada admite hasta 20 caracteres alfanuméricos. Se eliminan los espacios y guiones y se usan mayúsculas.',
+    description: 'Hasta 20 caracteres alfanuméricos tras quitar espacios y guiones.',
   })
   @Transform(({ value }: { value: unknown }) =>
     typeof value === 'string'

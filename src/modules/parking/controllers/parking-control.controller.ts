@@ -1,14 +1,7 @@
 import { Controller, Get, Header, Query } from '@nestjs/common';
-import {
-  ApiConflictResponse,
-  ApiOkResponse,
-  ApiOperation,
-  ApiTags,
-} from '@nestjs/swagger';
-import {
-  ParkingVerificationDto,
-  ParkingVerificationQueryDto,
-} from '../dto/parking-control.dto.js';
+import { ApiOkResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { ParkingPlateDto } from '../../../common/dto/parking-plate.dto.js';
+import { ParkingVerificationDto } from '../dto/parking-control.dto.js';
 import { ParkingControlService } from '../services/parking-control.service.js';
 
 @ApiTags('Parking control')
@@ -18,18 +11,9 @@ export class ParkingControlController {
 
   @Get('verification')
   @Header('Cache-Control', 'no-store')
-  @ApiOperation({
-    summary: 'Verificar el estacionamiento vigente por placa y tramo',
-  })
-  @ApiOkResponse({
-    type: ParkingVerificationDto,
-    description: 'Incluye la sesión vigente o null si no existe.',
-  })
-  @ApiConflictResponse({
-    description:
-      'La placa tiene más de una sesión vigente en el tramo solicitado.',
-  })
-  verify(@Query() query: ParkingVerificationQueryDto) {
-    return this.parkingControlService.verify(query);
+  @ApiOperation({ summary: 'Verificar la vigencia por placa' })
+  @ApiOkResponse({ type: ParkingVerificationDto })
+  verify(@Query() { plate }: ParkingPlateDto) {
+    return this.parkingControlService.verify(plate);
   }
 }

@@ -18,8 +18,7 @@ export class CreateParkingPaymentDto extends ParkingPlateDto {
     type: 'integer',
     minimum: 1,
     example: 120,
-    description:
-      'Minutos comprados en múltiplos del bloque configurado. El último bloque se cobra completo aunque venza al cierre.',
+    description: 'Múltiplo del bloque configurado. El último bloque se cobra completo.',
   })
   @IsInt()
   @Min(1)
@@ -30,14 +29,10 @@ export class PaymentSessionDto {
   @ApiProperty({ type: 'integer', example: 42 })
   id: number;
 
-  @ApiProperty({
-    example: '2026-11-18T15:00:00.000Z',
-  })
+  @ApiProperty()
   startsAt: Date;
 
-  @ApiProperty({
-    example: '2026-11-18T19:00:00.000Z',
-  })
+  @ApiProperty()
   expiresAt: Date;
 }
 
@@ -62,7 +57,7 @@ export class PaymentStatusDto {
     type: String,
     format: 'date-time',
     nullable: true,
-    description: 'Cierre cotizado si el último bloque es parcial.',
+    description: 'Hora de cierre si el bloque final es parcial.',
   })
   quotedExpiresAt: Date | null;
 
@@ -78,7 +73,7 @@ export class QrPaymentDto extends PaymentStatusDto {
     additionalProperties: true,
     nullable: true,
     example: null,
-    description: 'Reservado para los datos del QR bancario. Actualmente es null.',
+    description: 'Datos del QR bancario. Actualmente null.',
   })
   qr: null;
 }
@@ -93,6 +88,6 @@ export class CashPaymentDto extends PickType(PaymentStatusDto, ['id', 'amount'])
   @ApiProperty({ example: '2026-11-18T15:00:00.000Z' })
   paidAt: Date;
 
-  @ApiProperty({ type: PaymentSessionDto })
+  @ApiProperty()
   session: PaymentSessionDto;
 }

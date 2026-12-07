@@ -7,30 +7,29 @@ export function* parkingWindows(
   intervalMinutes: number,
   durationMinutes = intervalMinutes,
 ) {
-  let elapsed = 0;
+  let previousChargeableMs = 0;
   for (const { startsAt, endsAt } of intervals) {
-    const start = startsAt.getTime();
-    const chargeableUntil = elapsed + endsAt.getTime() - start;
-    while (durationMinutes * MILLISECONDS_PER_MINUTE <= chargeableUntil) {
-      // Cada yield entrega una opción. Al restar lo acumulado, solo se suman los minutos que caben en este intervalo.
+    const intervalStart = startsAt.getTime();
+    const chargeableMs = previousChargeableMs + endsAt.getTime() - intervalStart;
+    while (durationMinutes * MILLISECONDS_PER_MINUTE <= chargeableMs) {
       yield {
         durationMinutes,
-        expiresAt: new Date(start + durationMinutes * MILLISECONDS_PER_MINUTE - elapsed),
+        expiresAt: new Date(intervalStart + durationMinutes * MILLISECONDS_PER_MINUTE - previousChargeableMs),
         truncatedAtClose: false,
       };
       durationMinutes += intervalMinutes;
     }
-    elapsed = chargeableUntil;
+    previousChargeableMs = chargeableMs;
   }
 
   const closing = intervals.at(-1);
-  // Hay un bloque parcial solo si queda tiempo después del bloque anterior.
-  if (closing && (durationMinutes - intervalMinutes) * MILLISECONDS_PER_MINUTE < elapsed) {
+  // El último bloque se cobra si queda tiempo tras el bloque anterior.
+  if (closing && (durationMinutes - intervalMinutes) * MILLISECONDS_PER_MINUTE < previousChargeableMs) {
     yield { durationMinutes, expiresAt: closing.endsAt, truncatedAtClose: true };
   }
 }
 
-export function calculateParkingAmount(blockAmount: string, blocks: number): string {
+export function calculateParkingAmount(blockAmount: string, blocks: number) {
   const blockCents = Math.round(Number(blockAmount) * 100);
   return ((blockCents * blocks) / 100).toFixed(2);
 }

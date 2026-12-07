@@ -10,6 +10,9 @@ export class Payment {
   @PrimaryGeneratedColumn('uuid')
   id: string;
 
+  @Column('uuid', { unique: true })
+  idempotencyKey: string;
+
   @Column('enum', { enum: ['parking', 'infraction'] })
   purpose: 'parking' | 'infraction';
 

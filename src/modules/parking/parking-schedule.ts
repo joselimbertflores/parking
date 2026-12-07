@@ -11,13 +11,12 @@ export interface ChargeableInterval {
   endsAt: Date;
 }
 
-export function isSameParkingDay(first: Date, second: Date): boolean {
+export function isSameParkingDay(first: Date, second: Date) {
   return parkingDate.format(first) === parkingDate.format(second);
 }
 
 export async function getPurchaseTime(manager: EntityManager) {
   const startsAt = new Date();
-  // La fecha local determina qué horario semanal y qué feriados se aplican.
   const intervals = await manager.query<ChargeableInterval[]>(
     `WITH local_day AS (
        SELECT ($1::timestamptz AT TIME ZONE $2)::date AS date

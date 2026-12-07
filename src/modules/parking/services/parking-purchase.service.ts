@@ -1,15 +1,14 @@
 import { BadRequestException, ConflictException, Injectable, ServiceUnavailableException } from '@nestjs/common';
 import { DataSource, MoreThan } from 'typeorm';
 import type { EntityManager } from 'typeorm';
-
+import { Infraction } from '../../infractions/entities/infractions.entity.js';
 import type { CreateParkingPaymentDto } from '../../payments/dto/payment.dto.js';
-import type { ParkingPurchaseOptionDto } from '../dto/parking-purchase.dto.js';
-import { calculateParkingAmount, parkingWindows } from '../parking-purchase.js';
-import { ParkingSegmentsService } from './parking-segments.service.js';
 import { ParkingRate } from '../entities/parking-rates.entity.js';
 import { ParkingSession } from '../entities/parking-sessions.entity.js';
+import { calculateParkingAmount, parkingWindows } from '../parking-purchase.js';
 import { getPurchaseTime } from '../parking-schedule.js';
 import type { ChargeableInterval } from '../parking-schedule.js';
+import { ParkingSegmentsService } from './parking-segments.service.js';
 
 @Injectable()
 export class ParkingPurchaseService {
@@ -18,31 +17,29 @@ export class ParkingPurchaseService {
     private readonly parkingSegmentsService: ParkingSegmentsService,
   ) {}
 
-  async getOptions(parkingSegmentId: number) {
+  async getOptions(parkingSegmentId: number, plate?: string) {
     await this.parkingSegmentsService.requireActive(parkingSegmentId);
     const manager = this.dataSource.manager;
-    const { intervals } = await getPurchaseTime(manager);
+    const { intervals, nextStartsAt } = await this.getAvailability(manager, plate);
 
     if (!intervals.length) return [];
 
     const { amount: blockAmount, intervalMinutes } = await this.requireRate(manager);
-    const options: ParkingPurchaseOptionDto[] = [];
-    for (const { durationMinutes } of parkingWindows(intervals, intervalMinutes)) {
-      const amount = calculateParkingAmount(blockAmount, durationMinutes / intervalMinutes);
-      options.push({ durationMinutes, amount });
+    const options = [];
+    for (const { durationMinutes, expiresAt } of parkingWindows(intervals, intervalMinutes)) {
+      if (nextStartsAt && expiresAt > nextStartsAt) break;
+      options.push({ durationMinutes, amount: calculateParkingAmount(blockAmount, durationMinutes / intervalMinutes) });
     }
     return options;
   }
 
-  async getQuote(
-    { parkingSegmentId, plate, durationMinutes }: CreateParkingPaymentDto,
-    manager = this.dataSource.manager,
-  ) {
-    const { purchasedAt, intervals, session, nextStartsAt } = await this.getAvailability(
-      parkingSegmentId,
-      plate,
-      manager,
-    );
+  async lockForSessionPurchase(plate: string, manager: EntityManager) {
+    // Serializa las compras de una placa aunque todavía no exista una sesión.
+    await manager.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`parking:${plate}`]);
+  }
+
+  async getQuote({ plate, durationMinutes }: CreateParkingPaymentDto, manager: EntityManager) {
+    const { purchasedAt, intervals, session, nextStartsAt } = await this.getPurchaseAvailability(plate, manager);
     if (!intervals.length && !session) {
       throw new ConflictException('En este momento no hay horario de cobro.');
     }
@@ -56,45 +53,43 @@ export class ParkingPurchaseService {
   }
 
   async getSessionWindow(
-    { parkingSegmentId, plate, durationMinutes }: CreateParkingPaymentDto,
+    { plate, durationMinutes }: CreateParkingPaymentDto,
     intervalMinutes: number,
     manager: EntityManager,
   ) {
-    const { purchasedAt, intervals, session, nextStartsAt } = await this.getAvailability(
-      parkingSegmentId,
-      plate,
-      manager,
-    );
+    const { purchasedAt, intervals, session, nextStartsAt } = await this.getPurchaseAvailability(plate, manager);
     return { purchasedAt, session, ...this.requireWindow(intervals, intervalMinutes, durationMinutes, nextStartsAt) };
   }
 
-  private async getAvailability(parkingSegmentId: number, plate: string, manager: EntityManager) {
+  private async getPurchaseAvailability(plate: string, manager: EntityManager) {
+    // Restricción provisional, sujeta a la definición de la normativa municipal.
+    if (await manager.existsBy(Infraction, { status: 'pending', ticket: { plate } })) {
+      throw new ConflictException('El vehículo tiene infracciones pendientes de pago');
+    }
+    return this.getAvailability(manager, plate);
+  }
+
+  private async getAvailability(manager: EntityManager, plate?: string) {
     const { startsAt: purchasedAt, intervals } = await getPurchaseTime(manager);
-    if (!intervals.length) {
+    if (!plate || !intervals.length) {
       return { purchasedAt, intervals, session: null, nextStartsAt: undefined };
     }
 
-    // Las dos primeras sesiones aún sin vencer bastan para detectar duplicados o un próximo solapamiento.
-    const [first, second] = await manager.find(ParkingSession, {
-      where: { plate, parkingSegmentId, expiresAt: MoreThan(purchasedAt) },
+    const [firstSession, secondSession] = await manager.find(ParkingSession, {
+      where: { plate, expiresAt: MoreThan(purchasedAt) },
       order: { startsAt: 'ASC' },
       take: 2,
     });
-    const session = first && first.startsAt <= purchasedAt ? first : null;
-    const nextStartsAt = (session ? second : first)?.startsAt;
-    if (nextStartsAt && nextStartsAt <= purchasedAt) {
-      throw new ConflictException('La placa tiene más de una sesión vigente en este tramo.');
-    }
-
-    // La compra ocurre en horario de cobro. La ampliación consume solo los intervalos restantes tras el vencimiento.
-    const available = session
+    const session = firstSession && firstSession.startsAt <= purchasedAt ? firstSession : null;
+    const nextStartsAt = (session ? secondSession : firstSession)?.startsAt;
+    const availableIntervals = session
       ? intervals
           .filter(({ endsAt }) => endsAt > session.expiresAt)
           .map((interval) =>
             interval.startsAt < session.expiresAt ? { ...interval, startsAt: session.expiresAt } : interval,
           )
       : intervals;
-    return { purchasedAt, intervals: available, session, nextStartsAt };
+    return { purchasedAt, intervals: availableIntervals, session, nextStartsAt };
   }
 
   private requireWindow(
@@ -109,9 +104,7 @@ export class ParkingPurchaseService {
     }
     const { expiresAt, truncatedAtClose } = window;
     if (nextStartsAt && nextStartsAt < expiresAt) {
-      throw new ConflictException(
-        'La placa ya tiene una sesión que se solapa con la vigencia solicitada en este tramo.',
-      );
+      throw new ConflictException('La placa ya tiene una sesión que se solapa con la vigencia solicitada.');
     }
     return { expiresAt, quotedExpiresAt: truncatedAtClose ? expiresAt : null };
   }

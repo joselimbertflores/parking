@@ -1,17 +1,8 @@
-import { Body, Controller, Get, Header, Param, ParseUUIDPipe, Post } from '@nestjs/common';
-import {
-  ApiBadRequestResponse,
-  ApiBody,
-  ApiConflictResponse,
-  ApiCreatedResponse,
-  ApiForbiddenResponse,
-  ApiOkResponse,
-  ApiOperation,
-  ApiParam,
-  ApiTags,
-} from '@nestjs/swagger';
+import { Body, Controller, Get, Header, Headers, Param, ParseUUIDPipe, Post } from '@nestjs/common';
+import { ApiCreatedResponse, ApiHeader, ApiOkResponse, ApiOperation, ApiParam, ApiTags } from '@nestjs/swagger';
 import { CashPaymentDto, CreateParkingPaymentDto, PaymentStatusDto, QrPaymentDto } from '../dto/payment.dto.js';
 import { PaymentsService } from '../services/payments.service.js';
+import { idempotencyHeader, parseIdempotencyKey } from './idempotency-header.js';
 
 @ApiTags('Payments')
 @Controller('payments')
@@ -19,39 +10,25 @@ export class PaymentsController {
   constructor(private readonly paymentsService: PaymentsService) {}
 
   @Post('qr')
-  @ApiOperation({ summary: 'Crear una intención de pago QR pendiente' })
-  @ApiBody({ type: CreateParkingPaymentDto })
+  @ApiOperation({ summary: 'Crear pago QR' })
+  @ApiHeader(idempotencyHeader)
   @ApiCreatedResponse({ type: QrPaymentDto })
-  @ApiConflictResponse({
-    description: 'Fuera del horario de cobro, sin tiempo suficiente o con sesiones en conflicto.',
-  })
-  createQr(@Body() dto: CreateParkingPaymentDto) {
-    return this.paymentsService.createQr(dto);
+  createQr(@Headers('idempotency-key') key: string | undefined, @Body() dto: CreateParkingPaymentDto) {
+    return this.paymentsService.createQr(dto, parseIdempotencyKey(key));
   }
 
   @Post('cash')
-  @ApiOperation({
-    summary: 'Registrar un pago en efectivo en desarrollo',
-    description: 'Temporalmente disponible con NODE_ENV=development. Registra el pago confirmado sin autenticación.',
-  })
-  @ApiBody({ type: CreateParkingPaymentDto })
+  @ApiOperation({ summary: 'Registrar efectivo', description: 'Disponible en desarrollo.' })
+  @ApiHeader(idempotencyHeader)
   @ApiCreatedResponse({ type: CashPaymentDto })
-  @ApiBadRequestResponse({ description: 'Datos del pago inválidos.' })
-  @ApiForbiddenResponse({
-    description: 'El registro en efectivo sin autenticación solo está habilitado en desarrollo.',
-  })
-  @ApiConflictResponse({
-    description: 'Fuera del horario de cobro, sin tiempo suficiente o con sesiones en conflicto.',
-  })
-  createCash(@Body() dto: CreateParkingPaymentDto) {
-    // TODO: Pasar el ID del controlador autenticado cuando se integre SIAU.
-    return this.paymentsService.createCash(dto, null);
+  createCash(@Headers('idempotency-key') key: string | undefined, @Body() dto: CreateParkingPaymentDto) {
+    return this.paymentsService.createCash(dto, null, parseIdempotencyKey(key));
   }
 
   @Get(':id')
   @Header('Cache-Control', 'no-store')
-  @ApiOperation({ summary: 'Consultar un pago y la vigencia de su sesión' })
-  @ApiParam({ name: 'id', schema: { type: 'string', format: 'uuid' } })
+  @ApiOperation({ summary: 'Consultar pago y vigencia' })
+  @ApiParam({ name: 'id', type: 'string', format: 'uuid' })
   @ApiOkResponse({ type: PaymentStatusDto })
   getStatus(@Param('id', ParseUUIDPipe) id: string) {
     return this.paymentsService.getStatus(id);

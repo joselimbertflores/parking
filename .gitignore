@@ -50,6 +50,7 @@ lerna-debug.log*
 .tmp
 
 # Runtime data
+/storage/uploads/infractions/
 pids
 *.pid
 *.seed
